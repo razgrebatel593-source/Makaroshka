@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       architecture:
-        description: "Virtual machine architecture"
+        description: "VM architecture"
         required: true
         type: choice
         options:
@@ -14,7 +14,7 @@ on:
           - ppc
 
       vm_config:
-        description: "Complete VM configuration in JSON"
+        description: "Complete VM configuration (JSON)"
         required: true
         type: string
         default: |
@@ -22,8 +22,8 @@ on:
             "name": "MyVirtualMachine",
             "memory": 4096,
             "smp": 4,
-            "machine": "q35",
-            "cpu": "max",
+            "machine": null,
+            "cpu": null,
             "disks": [
               {"mode":"create","size":40,"unit":"GiB","format":"qcow2"},
               {"mode":"create","size":20,"unit":"GiB","format":"qcow2"},
@@ -32,9 +32,9 @@ on:
             ],
             "cdroms": ["", ""],
             "floppies": ["", ""],
-            "vga": "std",
-            "sound": "hda",
-            "network": "virtio-net-pci",
+            "vga": null,
+            "sound": null,
+            "network": null,
             "custom_args": []
           }
 
@@ -46,23 +46,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  virtual-machine:
+  qemu:
     name: QEMU Virtual Machine
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     env:
-      DEBIAN_FRONTEND: noninteractive
       VM_ARCH: ${{ inputs.architecture }}
       VM_CONFIG: ${{ inputs.vm_config }}
+      DEBIAN_FRONTEND: noninteractive
 
     steps:
 
-      # ==========================================
-      # 1. SYSTEM INSTALLATION
-      # ==========================================
+      # =========================================
+      # INSTALLATION
+      # =========================================
 
-      - name: Install system dependencies
+      - name: Install dependencies
         run: |
           sudo apt-get update
 
@@ -80,16 +80,15 @@ jobs:
             nginx \
             apache2-utils \
             aria2 \
+            python3 \
             curl \
             wget \
             jq \
-            python3 \
-            python3-pip \
+            openssl \
             xz-utils \
-            unzip \
-            openssl
+            unzip
 
-      - name: Install Cloudflare Tunnel
+      - name: Install Cloudflared
         run: |
           curl -fL \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
@@ -99,29 +98,32 @@ jobs:
 
           cloudflared --version
 
-      # ==========================================
-      # 2. PREPARE DIRECTORIES
-      # ==========================================
+      # =========================================
+      # DIRECTORY STRUCTURE
+      # =========================================
 
-      - name: Prepare VM environment
+      - name: Initialize environment
         run: |
           mkdir -p \
             vm-data/disks \
             vm-data/media \
             vm-data/logs \
-            /tmp/qemu-control
+            /tmp/qemu-vm
 
-      # ==========================================
-      # 3. PULSE AUDIO
-      # ==========================================
+      # =========================================
+      # AUDIO
+      # =========================================
 
       - name: Configure PulseAudio
         run: |
-          pulseaudio --start \
+          pulseaudio \
+            --start \
             --exit-idle-time=-1 \
             --log-target=file:/tmp/pulseaudio.log
 
           sleep 2
+
+          pactl info
 
           pactl load-module module-null-sink \
             sink_name=qemu_output \
@@ -129,103 +131,106 @@ jobs:
 
           pactl set-default-sink qemu_output
 
-          pactl info
+          pactl set-sink-volume qemu_output 100%
 
-      # ==========================================
-      # 4. VM CONFIGURATION AND DISK CREATION
-      # ==========================================
+      # =========================================
+      # CONFIGURATION GENERATOR
+      # =========================================
 
-      - name: Generate QEMU configuration
+      - name: Generate VM configuration
         run: |
-          cat > /tmp/prepare_vm.py <<'PY'
+          cat > /tmp/prepare.py <<'PY'
           import json
           import os
           import re
           import subprocess
-          import sys
           import urllib.parse
 
-          config = json.loads(os.environ["VM_CONFIG"])
+          cfg = json.loads(os.environ["VM_CONFIG"])
           arch = os.environ["VM_ARCH"]
 
           if arch not in ("x86_64", "aarch64", "ppc"):
               raise ValueError("Unsupported architecture")
 
-          binaries = {
-              "x86_64": "qemu-system-x86_64",
-              "aarch64": "qemu-system-aarch64",
-              "ppc": "qemu-system-ppc"
-          }
-
-          defaults = {
+          profiles = {
               "x86_64": {
+                  "binary": "qemu-system-x86_64",
                   "machine": "q35",
                   "cpu": "max",
                   "vga": "std",
+                  "sound": "ich9-intel-hda",
                   "network": "virtio-net-pci",
-                  "sound": "hda",
-                  "disk_device": "virtio-blk-pci",
+                  "disk": "virtio-blk-pci",
                   "scsi": "virtio-scsi-pci",
-                  "net_device": "virtio-net-pci"
+                  "floppy": True
               },
               "aarch64": {
+                  "binary": "qemu-system-aarch64",
                   "machine": "virt",
                   "cpu": "max",
                   "vga": "device:virtio-gpu-device",
+                  "sound": "none",
                   "network": "virtio-net-device",
-                  "sound": "virtio-sound-device",
-                  "disk_device": "virtio-blk-device",
+                  "disk": "virtio-blk-device",
                   "scsi": "virtio-scsi-device",
-                  "net_device": "virtio-net-device"
+                  "floppy": False
               },
               "ppc": {
+                  "binary": "qemu-system-ppc",
                   "machine": "mac99",
                   "cpu": "G4",
                   "vga": "std",
-                  "network": "virtio-net-pci",
                   "sound": "none",
-                  "disk_device": "virtio-blk-pci",
+                  "network": "virtio-net-pci",
+                  "disk": "virtio-blk-pci",
                   "scsi": "virtio-scsi-pci",
-                  "net_device": "virtio-net-pci"
+                  "floppy": False
               }
           }
 
-          d = defaults[arch]
+          p = profiles[arch]
 
           def run(args):
               subprocess.run(args, check=True)
 
-          def download(source, destination):
-              parsed = urllib.parse.urlparse(source)
+          def download(url, destination):
+              parsed = urllib.parse.urlparse(url)
 
               if parsed.scheme not in ("http", "https"):
-                  raise ValueError("Import source must be HTTP or HTTPS")
+                  raise ValueError("Only HTTP/HTTPS imports are supported")
 
               run([
                   "aria2c",
                   "--allow-overwrite=true",
                   "--auto-file-renaming=false",
                   "--file-allocation=none",
+                  "--check-certificate=true",
                   "-x", "8",
                   "-s", "8",
                   "-d", os.path.dirname(destination),
                   "-o", os.path.basename(destination),
-                  source
+                  url
               ])
 
-          def valid_size(value, unit):
-              size = float(value)
+          def get_image_format(path):
+              result = subprocess.check_output([
+                  "qemu-img",
+                  "info",
+                  "--output=json",
+                  path
+              ])
 
-              if size <= 0 or size > 1048576:
-                  raise ValueError("Invalid disk size")
+              info = json.loads(result)
+              fmt = info["format"]
 
-              if unit not in ("MiB", "GiB", "TiB"):
-                  raise ValueError("Invalid disk unit")
+              if fmt not in ("qcow2", "raw"):
+                  raise ValueError("Unsupported disk image format: " + fmt)
 
-              return f"{size}{unit}"
+              return fmt
 
           def prepare_disk(disk, index):
               path = f"vm-data/disks/disk{index + 1}.img"
+
               mode = disk.get("mode", "create")
 
               if mode == "create":
@@ -234,16 +239,20 @@ jobs:
                   if fmt not in ("qcow2", "raw"):
                       raise ValueError("Invalid disk format")
 
-                  size = valid_size(
-                      disk.get("size", 20),
-                      disk.get("unit", "GiB")
-                  )
+                  size = float(disk.get("size", 20))
+                  unit = disk.get("unit", "GiB")
+
+                  if size <= 0 or size > 1048576:
+                      raise ValueError("Invalid disk size")
+
+                  if unit not in ("MiB", "GiB", "TiB"):
+                      raise ValueError("Invalid size unit")
 
                   run([
                       "qemu-img", "create",
                       "-f", fmt,
                       path,
-                      size
+                      f"{size:g}{unit}"
                   ])
 
               elif mode == "existing":
@@ -251,127 +260,134 @@ jobs:
 
                   if not source:
                       raise ValueError(
-                          f"Disk {index + 1}: missing source URL"
+                          f"Disk {index + 1}: missing source"
                       )
 
                   download(source, path)
+                  fmt = get_image_format(path)
 
               else:
-                  raise ValueError("Invalid disk mode")
+                  raise ValueError("Unknown disk mode")
 
-              info = json.loads(subprocess.check_output([
-                  "qemu-img", "info",
-                  "--output=json", path
-              ]))
-
-              fmt = info["format"]
-
-              if fmt not in ("qcow2", "raw"):
-                  raise ValueError("Unsupported imported image format")
+              if mode == "create":
+                  get_image_format(path)
 
               return path, fmt
 
-          def prepare_media(source, name):
+          def prepare_media(source, filename):
               if not source:
                   return None
 
-              path = f"vm-data/media/{name}"
+              destination = "vm-data/media/" + filename
+              download(source, destination)
 
-              download(source, path)
+              return destination
 
-              return path
-
-          # Exactly four HDD slots.
-          disks = config.get("disks", [])
+          disks = cfg.get("disks", [])
 
           if len(disks) != 4:
-              raise ValueError("Exactly four HDD configurations required")
+              raise ValueError("Exactly four HDD entries are required")
 
-          # Exactly two optical drives and two floppy drives.
-          cdroms = config.get("cdroms", ["", ""])
-          floppies = config.get("floppies", ["", ""])
+          cdroms = cfg.get("cdroms", ["", ""])
+          floppies = cfg.get("floppies", ["", ""])
 
-          if len(cdroms) != 2 or len(floppies) != 2:
-              raise ValueError(
-                  "Exactly two CD-ROM and two Floppy slots required"
-              )
+          if len(cdroms) != 2:
+              raise ValueError("Exactly two CD-ROM entries are required")
+
+          if len(floppies) != 2:
+              raise ValueError("Exactly two Floppy entries are required")
+
+          memory = int(cfg.get("memory", 4096))
+          smp = int(cfg.get("smp", 4))
+
+          if not 128 <= memory <= 262144:
+              raise ValueError("Memory range: 128-262144 MiB")
+
+          if not 1 <= smp <= 64:
+              raise ValueError("CPU range: 1-64")
+
+          machine = cfg.get("machine") or p["machine"]
+          cpu = cfg.get("cpu") or p["cpu"]
+          vga = cfg.get("vga") or p["vga"]
+          sound = cfg.get("sound") or p["sound"]
+          network = cfg.get("network") or p["network"]
 
           command = [
-              binaries[arch],
-              "-name", str(config.get("name", "QEMU")),
-              "-m", str(int(config.get("memory", 4096))),
-              "-smp", str(int(config.get("smp", 4))),
-              "-machine", str(config.get("machine", d["machine"])),
-              "-cpu", str(config.get("cpu", d["cpu"])),
+              p["binary"],
+              "-name", str(cfg.get("name", "QEMU")),
+              "-m", str(memory),
+              "-smp", str(smp),
+              "-machine", str(machine),
+              "-cpu", str(cpu),
               "-accel", "tcg,thread=multi",
               "-display", "none",
               "-monitor", "none",
               "-no-reboot",
               "-vnc", "127.0.0.1:0",
               "-qmp",
-              "unix:/tmp/qemu-control/qmp.sock,server=on,wait=off",
+              "unix:/tmp/qemu-vm/qmp.sock,server=on,wait=off",
               "-boot", "menu=on"
           ]
 
-          memory = int(config.get("memory", 4096))
-          smp = int(config.get("smp", 4))
+          # Four hard disks.
 
-          if not 128 <= memory <= 262144:
-              raise ValueError("Memory must be between 128 and 262144 MiB")
-
-          if not 1 <= smp <= 64:
-              raise ValueError("CPU count must be between 1 and 64")
-
-          # HDD controller.
           for index, disk in enumerate(disks):
               path, fmt = prepare_disk(disk, index)
-
               drive_id = f"hdd{index + 1}"
 
               command += [
                   "-drive",
-                  f"file={path},if=none,id={drive_id},format={fmt}",
+                  f"file={path},if=none,id={drive_id},format={fmt},cache=writeback",
                   "-device",
-                  f"{d['disk_device']},drive={drive_id}"
+                  f"{p['disk']},drive={drive_id}"
               ]
 
-          # SCSI controller for CD-ROM devices.
-          command += ["-device", d["scsi"]]
+          # SCSI controller.
+
+          command += ["-device", p["scsi"]]
+
+          # Two CD-ROM slots.
 
           for index, source in enumerate(cdroms):
-              if source:
-                  path = prepare_media(
-                      source, f"cdrom{index + 1}.iso"
-                  )
+              if not source:
+                  continue
 
-                  drive_id = f"cdrom{index + 1}"
+              path = prepare_media(
+                  source,
+                  f"cdrom{index + 1}.iso"
+              )
 
-                  command += [
-                      "-drive",
-                      f"file={path},if=none,id={drive_id},media=cdrom,readonly=on",
-                      "-device",
-                      f"scsi-cd,drive={drive_id}"
-                  ]
+              drive_id = f"cdrom{index + 1}"
 
-          # Floppy controllers are architecture dependent.
-          if any(floppies) and arch != "x86_64":
+              command += [
+                  "-drive",
+                  f"file={path},if=none,id={drive_id},media=cdrom,format=raw,readonly=on",
+                  "-device",
+                  f"scsi-cd,drive={drive_id}"
+              ]
+
+          # Two floppy slots.
+
+          if any(floppies) and not p["floppy"]:
               raise ValueError(
-                  "Floppy drives in this configuration are enabled only for x86_64"
+                  "Floppy drives are supported only on x86_64"
               )
 
           for index, source in enumerate(floppies):
-              if source:
-                  path = prepare_media(
-                      source, f"floppy{index + 1}.img"
-                  )
+              if not source:
+                  continue
 
-                  command += [
-                      "-drive",
-                      f"file={path},if=floppy,format=raw"
-                  ]
+              path = prepare_media(
+                  source,
+                  f"floppy{index + 1}.img"
+              )
+
+              command += [
+                  "-drive",
+                  f"file={path},if=floppy,format=raw"
+              ]
 
           # Video.
-          vga = str(config.get("vga", d["vga"]))
 
           if vga != "none":
               if vga.startswith("device:"):
@@ -379,27 +395,29 @@ jobs:
               else:
                   command += ["-vga", vga]
 
-          # Audio backend is fixed.
-          # 48 kHz, PulseAudio, 100 ms buffer.
+          # Fixed PulseAudio backend.
+          # 48 kHz, 200 ms output buffer.
+
           command += [
               "-audiodev",
-              "pa,id=pa1,out.frequency=48000,out.buffer-length=100000"
+              "pa,id=pa1,out.frequency=48000,out.buffer-length=200000"
           ]
 
-          sound = str(config.get("sound", d["sound"]))
-
           if sound == "hda":
-              command += [
-                  "-device", "ich9-intel-hda",
-                  "-device", "hda-output,audiodev=pa1"
-              ]
-          elif sound != "none":
-              command += [
-                  "-device", f"{sound},audiodev=pa1"
-              ]
+              sound = "ich9-intel-hda"
+
+          if sound != "none":
+              if sound == "ich9-intel-hda":
+                  command += [
+                      "-device", sound,
+                      "-device", "hda-output,audiodev=pa1"
+                  ]
+              else:
+                  command += [
+                      "-device", f"{sound},audiodev=pa1"
+                  ]
 
           # Network.
-          network = str(config.get("network", d["network"]))
 
           if network != "none":
               command += [
@@ -407,25 +425,30 @@ jobs:
                   "-device", f"{network},netdev=net0"
               ]
 
-          # Custom arguments are an array, not a shell string.
-          custom = config.get("custom_args", [])
+          # User-defined additional arguments.
+
+          custom = cfg.get("custom_args", [])
 
           if not isinstance(custom, list):
               raise ValueError("custom_args must be a JSON array")
 
-          forbidden = {
-              "-audiodev", "-audio", "-vnc", "-qmp",
-              "-monitor", "-daemonize", "-display",
-              "-pidfile", "-S"
+          reserved = {
+              "-name", "-m", "-smp", "-machine", "-cpu",
+              "-accel", "-display", "-monitor", "-vnc",
+              "-qmp", "-audiodev", "-drive", "-device",
+              "-netdev", "-net", "-daemonize", "-pidfile",
+              "-incoming", "-S", "-audio"
           }
 
           for arg in custom:
               if not isinstance(arg, str):
-                  raise ValueError("Every custom argument must be a string")
+                  raise ValueError("Custom arguments must be strings")
 
-              if arg in forbidden:
+              option = arg.split("=", 1)[0]
+
+              if option in reserved:
                   raise ValueError(
-                      f"Custom argument {arg} is reserved"
+                      "Reserved QEMU option: " + option
                   )
 
           command += custom
@@ -433,33 +456,32 @@ jobs:
           with open("/tmp/qemu-command.json", "w") as f:
               json.dump(command, f)
 
-          print("QEMU configuration generated successfully")
+          print("VM configuration generated")
           print("Architecture:", arch)
-          print("Machine:", config.get("machine", d["machine"]))
-          print("CPU:", config.get("cpu", d["cpu"]))
-          print("Memory:", memory, "MiB")
-          print("CPU cores:", smp)
-          print("HDD count:", len(disks))
-          print("CD-ROM slots:", len(cdroms))
-          print("Floppy slots:", len(floppies))
-          print("Audio: PulseAudio / 48000 Hz")
+          print("Machine:", machine)
+          print("CPU:", cpu)
+          print("Memory:", memory)
+          print("SMP:", smp)
+          print("HDD:", len(disks))
+          print("CD-ROM:", len(cdroms))
+          print("Floppy:", len(floppies))
+          print("Audio: PulseAudio 48000 Hz")
           PY
 
-          python3 /tmp/prepare_vm.py
+          python3 /tmp/prepare.py
 
-      # ==========================================
-      # 5. WEB CONTROL PANEL
-      # ==========================================
+      # =========================================
+      # WEB INTERFACE
+      # =========================================
 
-      - name: Create web control panel
+      - name: Generate web interface
         run: |
-          cat > /tmp/qemu-control/index.html <<'HTML'
+          cat > /tmp/qemu-vm/index.html <<'HTML'
           <!DOCTYPE html>
           <html lang="en">
           <head>
           <meta charset="UTF-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
-
           <title>QEMU Virtual Machine</title>
 
           <style>
@@ -476,86 +498,94 @@ jobs:
             display: flex;
             flex-wrap: wrap;
             align-items: center;
-            gap: 10px;
+            gap: 9px;
             padding: 12px;
             background: #202630;
           }
 
           button {
-            border: 0;
-            padding: 9px 13px;
-            border-radius: 5px;
-            background: #343e4c;
+            background: #354153;
             color: white;
+            border: 0;
+            border-radius: 5px;
+            padding: 9px 13px;
             cursor: pointer;
+            min-height: 34px;
           }
 
           button:hover {
-            filter: brightness(1.2);
+            filter: brightness(1.25);
           }
 
-          .stop { background: #d93045; }
-          .reset { background: #18864b; }
-          .blue { background: #2464c5; }
+          .stop { background: #c83245; }
+          .reset { background: #16834b; }
+          .blue { background: #2464bd; }
 
           #status {
             margin-left: auto;
-            color: #8dd9a7;
+            font-size: 13px;
           }
 
           #screen {
             width: 100%;
             height: calc(100vh - 60px);
             border: 0;
-            display: block;
             background: black;
+            display: block;
           }
 
           #keyboard {
             position: fixed;
-            bottom: 0;
             left: 0;
             right: 0;
-            background: #202630;
-            border-top: 1px solid #49515d;
-            padding: 12px;
-            display: none;
-            max-height: 55vh;
+            bottom: 0;
+            max-height: 65vh;
             overflow-y: auto;
+            display: none;
+            padding: 12px;
+            background: #202630;
+            border-top: 1px solid #536071;
+            z-index: 10;
           }
 
-          #keyboard.show { display: block; }
+          #keyboard.show {
+            display: block;
+          }
+
+          .section {
+            border: 1px solid #465163;
+            border-radius: 7px;
+            margin-bottom: 10px;
+            padding: 10px;
+          }
 
           .keyrow {
             display: flex;
             flex-wrap: wrap;
             gap: 5px;
-            margin: 5px 0;
+            margin-top: 8px;
           }
 
           .keyrow button {
             min-width: 39px;
-            min-height: 35px;
           }
 
-          input {
-            background: #101318;
+          input, select {
+            background: #111820;
             color: white;
-            border: 1px solid #667080;
-            padding: 9px;
+            border: 1px solid #64748b;
             border-radius: 5px;
+            padding: 10px;
           }
 
           #combo {
             width: min(450px, 100%);
           }
 
-          .section {
-            margin: 10px 0;
-            padding: 8px;
-            border: 1px solid #444d5a;
-            border-radius: 7px;
+          #custom {
+            width: min(450px, 100%);
           }
+
           </style>
           </head>
 
@@ -576,25 +606,24 @@ jobs:
               Keyboard
             </button>
 
-            <span id="status">Connected</span>
+            <span id="status">Ready</span>
           </header>
 
           <iframe
             id="screen"
-            src="/novnc/vnc.html?host=window.location.hostname&port=window.location.port&path=websockify&autoconnect=true&resize=scale"
             allow="fullscreen">
           </iframe>
 
           <div id="keyboard">
 
             <div class="section">
-              <strong>Standard keys</strong>
+              <strong>Standard keyboard</strong>
               <div id="standard" class="keyrow"></div>
             </div>
 
             <div class="section">
-              <strong>Function keys</strong>
-              <div id="function" class="keyrow"></div>
+              <strong>Function keys F1-F24</strong>
+              <div id="functions" class="keyrow"></div>
             </div>
 
             <div class="section">
@@ -613,16 +642,17 @@ jobs:
             </div>
 
             <div class="section">
-              <strong>Multimedia and additional keys</strong>
+              <strong>Multimedia keys</strong>
               <div id="media" class="keyrow"></div>
             </div>
 
             <div class="section">
-              <strong>Custom key combination</strong>
+              <strong>Custom combinations</strong>
 
               <p>
                 <input id="combo"
-                  placeholder="Example: ctrl-alt-delete">
+                  placeholder="ctrl-alt-delete">
+
                 <button class="blue" onclick="sendCombo()">
                   Send combination
                 </button>
@@ -630,11 +660,26 @@ jobs:
 
               <p>
                 <input id="custom"
-                  placeholder="Custom QEMU key name">
+                  placeholder="QEMU key name">
+
                 <button onclick="sendCustom()">
                   Send key
                 </button>
               </p>
+
+              <p>
+                <input id="shortcut-name"
+                  placeholder="Shortcut name">
+
+                <input id="shortcut-value"
+                  placeholder="ctrl-alt-delete">
+
+                <button onclick="saveShortcut()">
+                  Save shortcut
+                </button>
+              </p>
+
+              <div id="shortcuts" class="keyrow"></div>
             </div>
 
           </div>
@@ -648,15 +693,17 @@ jobs:
               ["Shift","shift"], ["Ctrl","ctrl"],
               ["Alt","alt"], ["AltGr","alt_r"],
               ["Super","meta"], ["Menu","menu"],
+
               ..."abcdefghijklmnopqrstuvwxyz".split("").map(
                 k => [k,k]
               ),
+
               ..."0123456789".split("").map(
                 k => [k,k]
               )
             ],
 
-            function: Array.from(
+            functions: Array.from(
               {length:24},
               (_,i) => ["F"+(i+1),"f"+(i+1)]
             ),
@@ -667,18 +714,10 @@ jobs:
               ["Page Up","pgup"], ["Page Down","pgdn"],
               ["Up","up"], ["Down","down"],
               ["Left","left"], ["Right","right"],
-              ["Print Screen","print"], ["Scroll Lock","scroll_lock"],
+              ["Print Screen","print"],
+              ["Scroll Lock","scroll_lock"],
               ["Pause","pause"], ["Break","pause"],
               ["SysRq","sysrq"], ["Compose","compose"]
             ],
 
-            numpad: [
-              ["Num Lock","num_lock"],
-              ["KP 0","kp_0"], ["KP 1","kp_1"],
-              ["KP 2","kp_2"], ["KP 3","kp_3"],
-              ["KP 4","kp_4"], ["KP 5","kp_5"],
-              ["KP 6","kp_6"], ["KP 7","kp_7"],
-              ["KP 8","kp_8"], ["KP 9","kp_9"],
-              ["KP +","kp_add"], ["KP -","kp_subtract"],
-              ["KP *","kp_multiply"], ["KP /","kp_divide"],
-          
+            n
